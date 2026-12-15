@@ -26,10 +26,16 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import os, sys, urllib.request, urllib.error, json
+          import os, sys, urllib.request, urllib.error, json, re
           fields = {"STOCK_LIST": "STOCK_CONFIG", "EMAIL_SENDER": "SENDER", "EMAIL_PASSWORD": "MAIL_PASSWORD", "EMAIL_RECEIVERS": "RECEIVER"}
           for name, env in fields.items():
               print(name + ": " + ("已填写" if os.environ.get(env) else "未填写"))
+          codes = [c.strip() for c in os.environ.get("STOCK_CONFIG", "").split(",") if c.strip()]
+          if codes and all(re.fullmatch(r"[0-9]{6}", c) for c in codes) and len(codes) == len(set(codes)):
+              print("股票池格式校验: 通过，" + str(len(codes)) + "个标的（代码不公开）")
+          else:
+              print("股票池格式校验: 未填写或格式错误")
+              sys.exit(1)
           key = os.environ.get("DS_KEY")
           if not key:
               print("DEEPSEEK_API_KEY: 未填写")
@@ -41,6 +47,17 @@ jobs:
                   ids = [item.get("id") for item in payload.get("data", [])]
                   print("DeepSeek API: HTTP 200，模型列表请求成功")
                   print("deepseek-flash: " + ("可用" if "deepseek-flash" in ids else "未列出"))
+              if "deepseek-flash" not in ids:
+                  sys.exit(1)
+              # 最小生成测试，不发送股票池或个人信息。
+              body = json.dumps({"model":"deepseek-flash","messages":[{"role":"user","content":"Reply OK."}],"max_tokens":16,"stream":False}).encode("utf-8")
+              request = urllib.request.Request("https://api.deepseek.com/chat/completions", data=body, headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"}, method="POST")
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  completion = json.load(response)
+                  if not completion.get("choices"):
+                      print("DeepSeek 最小生成测试: 未返回生成结果")
+                      sys.exit(1)
+                  print("DeepSeek 最小生成测试: HTTP 200，成功返回结果")
           except urllib.error.HTTPError as e:
               print("DeepSeek API: HTTP " + str(e.code))
               sys.exit(1)
