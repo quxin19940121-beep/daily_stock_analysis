@@ -1,9 +1,11 @@
 name: 每日股票分析
+run-name: ${{ github.event_name == 'schedule' && (github.event.schedule == '47 0 * * 1-5' || github.event.schedule == '17 1 * * 1-5') && '股票日报｜盘前' || '每日股票分析' }}
 
 on:
   # 定时触发 - 北京时间交易日盘前、收盘后和晚间（UTC）
   schedule:
     - cron: '47 0 * * 1-5'    # 北京时间 08:47
+    - cron: '17 1 * * 1-5'    # 北京时间 09:17，盘前漏跑备用
     - cron: '30 7 * * 1-5'    # 北京时间 15:30
     - cron: '0 13 * * 1-5'    # 北京时间 21:00
   
@@ -34,7 +36,92 @@ permissions:
   contents: read
 
 jobs:
+  check-slot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+    outputs:
+      allowed: ${{ steps.slot.outputs.allowed }}
+    steps:
+      - id: slot
+        name: 核对北京时间窗口和盘前重复运行
+        env:
+          CRON_SLOT: ${{ github.event.schedule }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import subprocess
+          
+          UTC = dt.timezone.utc
+          BEIJING = dt.timezone(dt.timedelta(hours=8))
+          MORNING = {"47 0 * * 1-5", "17 1 * * 1-5"}
+          WINDOWS = {
+              "47 0 * * 1-5": (847, 1030),
+              "17 1 * * 1-5": (917, 1030),
+              "30 7 * * 1-5": (1530, 1830),
+              "0 13 * * 1-5": (2100, 2300),
+          }
+          MORNING_TITLE = "股票日报｜盘前"
+          ANALYSIS_STEP = "执行股票分析"
+          
+          def read_pages(endpoint, collection, **params):
+              args = ["gh", "api", "--method", "GET", "--paginate", "--slurp", endpoint]
+              for key, value in params.items():
+                  args.extend(["-f", f"{key}={value}"])
+              result = subprocess.run(args, check=True, capture_output=True, text=True, timeout=30)
+              return [entry for page in json.loads(result.stdout) for entry in page[collection]]
+          
+          def decide(event, slot, now, run_id, read):
+              if event == "workflow_dispatch":
+                  return True, "手动运行"
+              if event != "schedule" or slot not in WINDOWS:
+                  return False, "未识别的触发方式"
+              local = now.astimezone(BEIJING)
+              hhmm = local.hour * 100 + local.minute
+              lower, upper = WINDOWS[slot]
+              if local.weekday() >= 5 or not lower <= hhmm < upper:
+                  return False, "已超出该批次北京时间窗口，不补发"
+              if slot not in MORNING:
+                  return True, "在该批次运行窗口内"
+              runs = read("actions/workflows/00-daily-analysis.yml/runs", "workflow_runs",
+                          branch="main", event="schedule", created=f">={local.date()}T00:00:00Z",
+                          per_page=100)
+              for run in runs:
+                  if (run["id"] == run_id or run["display_title"] != MORNING_TITLE
+                          or run["status"] != "completed"):
+                      continue
+                  jobs = read(f'actions/runs/{run["id"]}/jobs', "jobs", filter="all", per_page=100)
+                  for job in jobs:
+                      for step in job.get("steps", []):
+                          if (step["name"] == ANALYSIS_STEP and step.get("started_at")
+                                  and step.get("conclusion") != "skipped"):
+                              return False, "同日盘前已进入分析，不重复发送"
+              return True, "同日盘前尚未进入分析"
+          
+          def main():
+              repo = os.environ["GITHUB_REPOSITORY"]
+              allowed, reason = decide(
+                  os.environ["GITHUB_EVENT_NAME"], os.environ.get("CRON_SLOT", ""),
+                  dt.datetime.now(UTC), int(os.environ["GITHUB_RUN_ID"]),
+                  lambda endpoint, collection, **params: read_pages(
+                      f"repos/{repo}/{endpoint}", collection, **params),
+              )
+              print(reason)
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+                  handle.write(f"allowed={str(allowed).lower()}\n")
+          
+          if __name__ == "__main__":
+              main()
+          PY
+
   analyze:
+    needs: check-slot
+    if: needs.check-slot.outputs.allowed == 'true'
     runs-on: ubuntu-latest
     # 兼容误将 STOCK_LIST 配到同名 Environment variables 的场景；
     # 推荐位置仍是 Settings -> Secrets and variables -> Actions -> Repository variables。
